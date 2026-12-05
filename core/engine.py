@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import sys
+import threading
 import time
 import unicodedata
 from pathlib import Path
@@ -70,6 +71,46 @@ def float32_to_pcm16(audio: np.ndarray, sample_rate: int = 48000) -> bytes:
     return int16_arr.tobytes()
 
 
+def mock_synthesis_enabled() -> bool:
+    return os.getenv("ALLOW_MOCK_SYNTHESIS", "").strip().lower() in ("1", "true", "yes")
+
+
+def _voice_from_npz(npz) -> Dict[str, Any]:
+    if "speaker_emb" not in npz:
+        raise ValueError("Tệp .npz giọng clone thiếu trường speaker_emb.")
+    emb = npz["speaker_emb"].astype(np.float32)
+    if emb.size == 0 or not np.isfinite(emb).all():
+        raise ValueError("speaker_emb trong tệp .npz giọng clone không hợp lệ.")
+    codes = npz["codes"].astype(np.int64) if "codes" in npz else None
+    return {"speaker_emb": emb, "codes": codes}
+
+
+def load_custom_voice(ref_npz_bytes: Optional[bytes], ref_npz_path: Optional[str]) -> Optional[Dict[str, Any]]:
+    """Parse a cloned-voice reference, raising ValueError (a 400) when it is unusable.
+
+    Returns None when no reference was supplied, i.e. a preset voice is meant.
+    """
+    if ref_npz_bytes:
+        try:
+            with io.BytesIO(ref_npz_bytes) as bio, np.load(bio, allow_pickle=False) as npz:
+                return _voice_from_npz(npz)
+        except ValueError:
+            raise
+        except Exception as e:
+            raise ValueError(f"Dữ liệu .npz giọng clone không đọc được: {e}") from e
+    if ref_npz_path:
+        if not Path(ref_npz_path).is_file():
+            raise ValueError("Tệp .npz giọng clone không tồn tại trên worker.")
+        try:
+            with np.load(ref_npz_path, allow_pickle=False) as npz:
+                return _voice_from_npz(npz)
+        except ValueError:
+            raise
+        except Exception as e:
+            raise ValueError(f"Tệp .npz giọng clone không đọc được: {e}") from e
+    return None
+
+
 def wav_from_float32(audio: np.ndarray, sample_rate: int = 48000) -> bytes:
     buf = io.BytesIO()
     sf.write(buf, audio, sample_rate, format="WAV", subtype="PCM_16")
@@ -79,6 +120,9 @@ def wav_from_float32(audio: np.ndarray, sample_rate: int = 48000) -> bytes:
 class ModelEngineService:
     def __init__(self):
         self._engine = None
+        # Serializes model loading: concurrent first requests would otherwise
+        # each construct a full engine.
+        self._load_lock = threading.Lock()
         # The worker always runs v3 Turbo. VIENEU_MODE is intentionally gone;
         # old deployments that still set it only get a warning (see below).
         self.engine_mode = "v3turbo"
@@ -279,6 +323,12 @@ class ModelEngineService:
     def _load_engine(self):
         if self._engine is not None:
             return self._engine
+        with self._load_lock:
+            if self._engine is not None:
+                return self._engine
+            return self._load_engine_locked()
+
+    def _load_engine_locked(self):
         if self.device_error:
             logger.error("Cannot load engine: %s", self.device_error)
             return None
@@ -371,32 +421,16 @@ class ModelEngineService:
         ref_npz_bytes: Optional[bytes] = None,
     ) -> Tuple[np.ndarray, int]:
         t0 = time.perf_counter()
+        # Parse the reference first: a broken clone must fail as an input error,
+        # never silently fall back to a preset voice that would then be cached.
+        custom_voice = load_custom_voice(ref_npz_bytes, ref_npz_path)
         engine = self._load_engine()
         if engine is not None:
-            # 1. Check if cloned voice .npz is provided
-            custom_voice = None
-            if ref_npz_bytes:
-                try:
-                    with io.BytesIO(ref_npz_bytes) as bio:
-                        npz = np.load(bio)
-                        emb = npz["speaker_emb"].astype(np.float32)
-                        codes = npz["codes"].astype(np.int64) if "codes" in npz else None
-                        custom_voice = {"speaker_emb": emb, "codes": codes}
-                except Exception as e:
-                    logger.warning(f"Failed to load speaker embedding from npz bytes: {e}")
-            elif ref_npz_path and Path(ref_npz_path).exists():
-                try:
-                    npz = np.load(ref_npz_path)
-                    emb = npz["speaker_emb"].astype(np.float32)
-                    codes = npz["codes"].astype(np.int64) if "codes" in npz else None
-                    custom_voice = {"speaker_emb": emb, "codes": codes}
-                except Exception as e:
-                    logger.warning(f"Failed to load speaker embedding from {ref_npz_path}: {e}")
-
             target_voice = custom_voice if custom_voice is not None else self.resolve_voice_name(voice_id)
             voice_display = "[Custom Cloned Voice .npz]" if custom_voice is not None else str(target_voice)
+            # Never log the text itself: it is user content.
             logger.info(
-                f"🎙️ [48kHz INFERENCE] Starting synthesis: text='{text[:60]}...' ({len(text)} chars) | "
+                f"🎙️ [48kHz INFERENCE] Starting synthesis: {len(text)} chars | "
                 f"Voice='{voice_display}' | Speed={speed}x | Pitch={pitch}st | Emotion={emotion_level}% | Mode={self.engine_mode}"
             )
 
@@ -441,7 +475,7 @@ class ModelEngineService:
             return audio_arr, SAMPLE_RATE
 
         # Fallback sine wave tone is ONLY permitted if explicitly enabled via ALLOW_MOCK_SYNTHESIS=1
-        if os.getenv("ALLOW_MOCK_SYNTHESIS", "").strip().lower() in ("1", "true", "yes"):
+        if mock_synthesis_enabled():
             duration = min(3.0, max(0.5, len(text) * 0.05 / max(0.5, speed)))
             t = np.linspace(0, duration, int(SAMPLE_RATE * duration), endpoint=False, dtype=np.float32)
             base_freq = 220.0 * (2.0 ** (pitch / 12.0))
@@ -459,24 +493,28 @@ class ModelEngineService:
         if engine is not None and hasattr(engine, "encode_reference"):
             try:
                 emb, codes = engine.encode_reference(audio_path)
-                if emb is not None and len(emb) > 0:
-                    np.savez(output_npz_path, speaker_emb=emb, codes=codes)
-                    elapsed = time.perf_counter() - t0
-                    logger.info(f"✅ [VOICE ENROLLMENT] Embedding extracted & saved to {output_npz_path.name} in {elapsed:.2f}s")
-                    return True
             except Exception as e:
-                logger.warning(f"Native reference encoding warning: {e}. Generating fallback embedding.")
-        elif engine is not None and hasattr(engine, "extract_features"):
+                # The engine is loaded, so a failure here is about this audio.
+                raise ValueError(f"Không thể trích xuất đặc trưng giọng từ tệp âm thanh: {e}") from e
+            if emb is None or len(emb) == 0:
+                raise ValueError("Không thể trích xuất đặc trưng giọng từ tệp âm thanh (embedding rỗng).")
+            np.savez(output_npz_path, speaker_emb=emb, codes=codes)
+            elapsed = time.perf_counter() - t0
+            logger.info(f"✅ [VOICE ENROLLMENT] Embedding extracted & saved to {output_npz_path.name} in {elapsed:.2f}s")
+            return True
+        if engine is not None and hasattr(engine, "extract_features"):
             try:
                 res = engine.extract_features(audio_path, str(output_npz_path))
-                elapsed = time.perf_counter() - t0
-                logger.info(f"✅ [VOICE ENROLLMENT] Features extracted to {output_npz_path.name} in {elapsed:.2f}s")
-                return res
             except Exception as e:
-                logger.warning(f"Extract features warning: {e}")
+                raise ValueError(f"Không thể trích xuất đặc trưng giọng từ tệp âm thanh: {e}") from e
+            if not res or not Path(output_npz_path).exists():
+                raise ValueError("Không thể trích xuất đặc trưng giọng từ tệp âm thanh.")
+            elapsed = time.perf_counter() - t0
+            logger.info(f"✅ [VOICE ENROLLMENT] Features extracted to {output_npz_path.name} in {elapsed:.2f}s")
+            return True
 
         # Fallback speaker embedding array ONLY if ALLOW_MOCK_SYNTHESIS=1
-        if os.getenv("ALLOW_MOCK_SYNTHESIS", "").strip().lower() in ("1", "true", "yes"):
+        if mock_synthesis_enabled():
             speaker_emb = np.zeros(192, dtype=np.float32)
             codes = np.zeros((1, 256), dtype=np.int64)
             np.savez(output_npz_path, speaker_emb=speaker_emb, codes=codes)

@@ -32,7 +32,10 @@ Current state of the inference worker. Git history is the changelog.
 - Health reports the resolved runtime: `engine_mode`, `device`, `device_requested`, `runtime`, `sample_rate`, `device_error`, and `max_concurrency`.
 - `POST /synthesize` accepts preset voices or cloned voices via `ref_npz_base64`, `ref_npz_path`, or `ref_audio_path`.
 - `ref_audio_path` is worker-local. A missing file returns 400 (input error), not 503, so gateways do not penalize a healthy worker.
-- `POST /embed` accepts multipart `audio_file` and returns a NumPy `.npz` with `speaker_emb` (192-d) and `codes`.
+- `POST /embed` accepts multipart `audio_file` (up to `MAX_EMBED_UPLOAD_BYTES`, 25 MB, else 413) and returns a NumPy `.npz` with `speaker_emb` (192-d) and `codes`. When the loaded engine cannot encode the audio it returns 422; it never substitutes a zero embedding outside `ALLOW_MOCK_SYNTHESIS`.
+- Cloned references are parsed before inference (`load_custom_voice`, `allow_pickle=False`). An unreadable `.npz`, a missing `speaker_emb`, a non-finite embedding, or a missing `ref_npz_path` is a 400; synthesis never silently falls back to a preset voice, which the gateway would then cache.
+- The engine loads lazily behind a lock (one load even under concurrent first requests), and request handlers run the load in a thread so the event loop and health probes stay responsive.
+- Logs record text length, never the text itself.
 - Path traversal and forbidden extensions are rejected before file access.
 - Text limit: 5,000 characters. Bounds: speed 0.5–2.0, pitch −12…+12, emotion 0–100.
 
