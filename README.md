@@ -34,7 +34,7 @@ Cloned voices use `ref_npz_base64` (preferred) or `ref_npz_path`. `ref_audio_pat
 
 Response: binary `audio/wav` with `X-Sample-Rate: 48000` and `X-Execution-Time-Ms`.
 
-Error contract: `400` for invalid input, including a missing `ref_audio_path`; `503` when the engine is not ready or inference fails. Gateways should treat 4xx as input errors and 5xx as worker faults.
+Error contract: `400` for invalid input, including a missing `ref_audio_path`, a missing `ref_npz_path`, or a `.npz` that cannot be read or lacks a finite `speaker_emb` (a broken reference never falls back to a preset voice); `413` for a reference upload over `MAX_EMBED_UPLOAD_BYTES`; `422` when `/embed` cannot extract an embedding from the audio; `503` when the engine is not ready or inference fails. `/embed` never returns a placeholder embedding outside mock mode. Gateways should treat 4xx as input errors and 5xx as worker faults.
 
 ## Configuration
 
@@ -54,6 +54,7 @@ Copy `.env.example` to `.env` or pass environment variables:
 | `HF_HUB_OFFLINE` | `0` | `1` forbids downloads; boot fails with 503 if weights are missing |
 | `SKIP_MODEL_PRELOAD` | `0` | `1` skips eager preload at boot |
 | `ALLOW_MOCK_SYNTHESIS` | `0` | `1` enables the 220 Hz mock tone (development only) |
+| `MAX_EMBED_UPLOAD_BYTES` | `26214400` | Largest reference audio accepted by `/embed` (25 MB) |
 
 Model directory resolution order: `HF_HOME` → `VIENEU_MODELS_DIR` → `/app/data/models` → `./models` → `./data/models` → Hugging Face cache.
 

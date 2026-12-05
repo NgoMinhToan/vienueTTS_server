@@ -1,6 +1,5 @@
 import asyncio
 import base64
-import io
 import logging
 import os
 import tempfile
@@ -9,13 +8,13 @@ import time
 from pathlib import Path
 from typing import Optional
 
-import numpy as np
 from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile
 
 from vienueTTS_server.core.engine import (
     SAMPLE_RATE,
     engine_service,
     float32_to_pcm16,
+    mock_synthesis_enabled,
     wav_from_float32,
 )
 from vienueTTS_server.core.security import verify_worker_api_key
@@ -32,6 +31,37 @@ logger = logging.getLogger("vienueTTS_server.inference")
 router = APIRouter(tags=["Inference"])
 
 ALLOWED_AUDIO_EXTENSIONS = {".wav", ".m4a", ".mp3", ".ogg", ".flac"}
+
+# Same cap as the gateway's clone upload.
+MAX_EMBED_UPLOAD_BYTES = int(os.getenv("MAX_EMBED_UPLOAD_BYTES", str(25 * 1024 * 1024)))
+
+
+async def _engine_available() -> bool:
+    """Load the engine off the event loop; True when it (or mock mode) can serve.
+
+    Loading takes seconds to minutes, so running it inline would stall every
+    other request, health probes included.
+    """
+    if engine_service.is_ready():
+        return True
+    engine = await asyncio.to_thread(engine_service._load_engine)
+    return engine is not None or mock_synthesis_enabled()
+
+
+async def _read_upload_capped(upload: UploadFile, limit: int) -> bytes:
+    if upload.size is not None and upload.size > limit:
+        raise HTTPException(status_code=413, detail="Tệp âm thanh tham chiếu quá lớn.")
+    chunks = []
+    total = 0
+    while True:
+        chunk = await upload.read(1024 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            raise HTTPException(status_code=413, detail="Tệp âm thanh tham chiếu quá lớn.")
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 # 0 keeps the historic unlimited behavior. The CUDA image sets 1 by default so
 # concurrent requests cannot exhaust VRAM.
@@ -194,12 +224,11 @@ async def synthesize(request: SynthesizeRequest):
             raise HTTPException(status_code=400, detail=f"Invalid Base64 ref_npz_base64: {e}")
 
     # Immediately reject if engine is not ready and mock synthesis is not enabled
-    if not engine_service.is_ready():
-        if engine_service._load_engine() is None and not os.getenv("ALLOW_MOCK_SYNTHESIS", "").strip().lower() in ("1", "true", "yes"):
-            raise HTTPException(
-                status_code=503,
-                detail="Dịch vụ AI Voice Inference chưa sẵn sàng. Model đang khởi tạo hoặc không tìm thấy checkpoint trọng số (503 Service Unavailable).",
-            )
+    if not await _engine_available():
+        raise HTTPException(
+            status_code=503,
+            detail="Dịch vụ AI Voice Inference chưa sẵn sàng. Model đang khởi tạo hoặc không tìm thấy checkpoint trọng số (503 Service Unavailable).",
+        )
 
     await metrics_tracker.record_start()
     t0 = time.perf_counter()
@@ -263,21 +292,23 @@ async def extract_speaker_embedding(audio_file: UploadFile = File(...)):
     Extract speaker embedding codes from reference audio file.
     Returns binary application/octet-stream representing NumPy .npz file.
     """
-    if not engine_service.is_ready():
-        if engine_service._load_engine() is None and not os.getenv("ALLOW_MOCK_SYNTHESIS", "").strip().lower() in ("1", "true", "yes"):
-            raise HTTPException(
-                status_code=503,
-                detail="Dịch vụ AI Voice Inference chưa sẵn sàng để trích xuất đặc trưng giọng (503 Service Unavailable).",
-            )
+    if not await _engine_available():
+        raise HTTPException(
+            status_code=503,
+            detail="Dịch vụ AI Voice Inference chưa sẵn sàng để trích xuất đặc trưng giọng (503 Service Unavailable).",
+        )
+
+    contents = await _read_upload_capped(audio_file, MAX_EMBED_UPLOAD_BYTES)
+    if not contents:
+        raise HTTPException(status_code=400, detail="Tệp âm thanh tham chiếu trống.")
 
     await metrics_tracker.record_start()
     t0 = time.perf_counter()
     temp_in = None
     temp_out = None
     try:
-        contents = await audio_file.read()
-        suffix = Path(audio_file.filename).suffix if audio_file.filename else ".wav"
-        if not suffix:
+        suffix = Path(audio_file.filename).suffix.lower() if audio_file.filename else ".wav"
+        if suffix not in ALLOWED_AUDIO_EXTENSIONS:
             suffix = ".wav"
 
         with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as f_in:
@@ -294,12 +325,11 @@ async def extract_speaker_embedding(audio_file: UploadFile = File(...)):
             ),
         )
 
-        if temp_out.exists() and temp_out.stat().st_size > 0:
-            npz_bytes = temp_out.read_bytes()
-        else:
-            buf = io.BytesIO()
-            np.savez(buf, speaker_emb=np.zeros(192, dtype=np.float32), codes=np.zeros((1, 256), dtype=np.int64))
-            npz_bytes = buf.getvalue()
+        # Never invent an embedding: a zero vector would "clone" successfully
+        # but produce an unusable voice.
+        if not (temp_out.exists() and temp_out.stat().st_size > 0):
+            raise RuntimeError("Embedding extraction produced no output file.")
+        npz_bytes = temp_out.read_bytes()
 
         duration_ms = (time.perf_counter() - t0) * 1000.0
         headers = {
@@ -307,6 +337,11 @@ async def extract_speaker_embedding(audio_file: UploadFile = File(...)):
             "X-Execution-Time-Ms": f"{duration_ms:.2f}",
         }
         return Response(content=npz_bytes, media_type="application/octet-stream", headers=headers)
+    except ValueError as e:
+        # The engine rejected this audio: an input error the gateway must not
+        # count against the worker's circuit breaker.
+        logger.warning(f"Embedding extraction rejected the reference audio: {e}")
+        raise HTTPException(status_code=422, detail=str(e))
     except Exception as e:
         logger.error(f"Inference embedding extraction error: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
